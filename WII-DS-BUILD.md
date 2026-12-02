@@ -27,7 +27,7 @@ as the candidate on which the tester confirmed Driver: San Francisco (PAL)
 connectivity. RELEASE-BUILD.json records exact source revisions and EXE hashes;
 SHA256SUMS.txt records archive hashes. Automated runtime checks apply to the
 publication build; a metadata-only rebuild is not a separate retail test.
-Rebuilds need not be bit-for-bit identical. No Playnite customization is included.
+Rebuilds need not be bit-for-bit identical.
 
 The fix keeps WD and NCD on the normal configured identity and atomically
 advertises it to P1 companions. Both emulators must be updated. Older clients
