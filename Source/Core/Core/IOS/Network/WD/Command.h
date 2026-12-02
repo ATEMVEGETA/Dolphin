@@ -172,13 +172,13 @@ private:
                                             std::size_t* packet_size = nullptr);
   void SendBridgeFrame(const IOCtlVRequest& request);
   void ClearBridgePeer();
-  void RemoveBridgePeer(unsigned short port, u16 reason, bool notify);
+  void RemoveBridgePeer(unsigned short port, u32 address, u16 reason, bool notify);
   void QueueBridgeDisconnect(const WD::WiiDSBridgeClient& client, u16 reason);
   void ProcessBridgeRounds();
   void StopBridgeSession();
   void WriteBridgeDiagnostic(std::string_view message) const;
   void SendBridgeManagementResponse(const u8* request_frame, std::size_t frame_size,
-                                    u8 response_subtype, u8 channel, unsigned short port,
+                                    u8 response_subtype, u8 channel, const WD::WiiDSBridgePeer& peer,
                                     u16 aid = 0, u16 status = 0);
 
   s32 m_ipc_owner_fd = -1;
@@ -197,7 +197,7 @@ private:
   std::deque<u32> m_recv_notification_requests;
   std::deque<std::array<u8, 0x94>> m_wii_ds_bridge_notifications;
   sf::UdpSocket m_wii_ds_bridge_socket;
-  sf::IpAddress m_wii_ds_bridge_peer_address = sf::IpAddress::LocalHost;
+  std::vector<sf::IpAddress> m_wii_ds_bridge_peer_addresses{sf::IpAddress::LocalHost};
   sf::IpAddress m_wii_ds_bridge_bind_address = sf::IpAddress::LocalHost;
   bool m_wii_ds_bridge_enabled = false;
   bool m_wii_ds_bridge_diagnostics = false;

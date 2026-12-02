@@ -38,6 +38,8 @@ struct WiiDSBridgePeer
   WiiDSBridgeClock::time_point last_ack{};
   u8 channel = 1;
   WiiDSBridgeClient client;
+  // Host-order IPv4 is part of the transport identity. Ports repeat on LAN PCs.
+  u32 address = 0x7f000001;
 };
 
 class WiiDSBridgePeerTable
@@ -59,24 +61,27 @@ public:
     std::optional<WiiDSBridgeClient> previous_client;
   };
 
-  WiiDSBridgePeer* Find(unsigned short port)
+  WiiDSBridgePeer* Find(unsigned short port, u32 address = 0x7f000001)
   {
     const auto it = std::find_if(m_peers.begin(), m_peers.end(),
-                                 [port](const auto& peer) { return peer.port == port; });
+                                 [port, address](const auto& peer) {
+                                   return port != 0 && peer.port == port && peer.address == address;
+                                 });
     return it == m_peers.end() ? nullptr : &*it;
   }
 
-  const WiiDSBridgePeer* Find(unsigned short port) const
+  const WiiDSBridgePeer* Find(unsigned short port, u32 address = 0x7f000001) const
   {
-    return const_cast<WiiDSBridgePeerTable*>(this)->Find(port);
+    return const_cast<WiiDSBridgePeerTable*>(this)->Find(port, address);
   }
 
   Registration Register(unsigned short port, std::string identity, bool multiplayer,
-                        WiiDSBridgeClock::time_point now, bool parent_identity = false)
+                        WiiDSBridgeClock::time_point now, bool parent_identity = false,
+                        u32 address = 0x7f000001)
   {
     if (port < WiiDSBridgeFirstPort || port > WiiDSBridgeLastPort)
       return {RegisterResult::Full, nullptr, {}};
-    auto* peer = Find(port);
+    auto* peer = Find(port, address);
     if (peer && peer->identity == identity && peer->multiplayer == multiplayer &&
         peer->parent_identity == parent_identity)
     {
@@ -87,7 +92,7 @@ public:
     // used alone; mixing one into an M2 session would misattribute replies.
     for (const auto& other : m_peers)
     {
-      if (other.port != 0 && other.port != port && (!multiplayer || !other.multiplayer))
+      if (other.port != 0 && &other != peer && (!multiplayer || !other.multiplayer))
         return {RegisterResult::LegacyConflict, nullptr, {}};
     }
     const bool replaced = peer != nullptr;
@@ -104,6 +109,7 @@ public:
     }
     *peer = {};
     peer->port = port;
+    peer->address = address;
     peer->identity = std::move(identity);
     peer->multiplayer = multiplayer;
     peer->parent_identity = parent_identity;
@@ -146,9 +152,9 @@ public:
     return {};
   }
 
-  void Remove(unsigned short port)
+  void Remove(unsigned short port, u32 address = 0x7f000001)
   {
-    if (auto* peer = Find(port))
+    if (auto* peer = Find(port, address))
       *peer = {};
   }
 
@@ -219,6 +225,7 @@ struct WiiDSBridgeRoundRecipient
   unsigned short port = 0;
   u64 generation = 0;
   std::array<u8, 6> mac{};
+  u32 address = 0x7f000001;
 };
 
 struct WiiDSBridgeRound
@@ -262,7 +269,7 @@ public:
     for (const auto& peer : peers.Peers())
     {
       if (peer.port != 0 && peer.multiplayer && peer.client.associated)
-        round.recipients[peer.client.aid] = {peer.port, peer.generation, peer.client.mac};
+        round.recipients[peer.client.aid] = {peer.port, peer.generation, peer.client.mac, peer.address};
     }
     m_rounds.emplace_back(std::move(round));
     return m_rounds.back().id;
@@ -281,7 +288,7 @@ public:
     const u16 bit = 1u << aid;
     const auto& recipient = it->recipients[aid];
     if ((it->target_mask & bit) == 0 || (it->received_mask & bit) != 0 ||
-        (it->failed_mask & bit) != 0 || recipient.port != peer.port ||
+        (it->failed_mask & bit) != 0 || recipient.port != peer.port || recipient.address != peer.address ||
         recipient.generation != peer.generation || recipient.mac != peer.client.mac)
       return false;
     it->replies[aid] = WiiDSBridgeReply{aid, std::move(payload)};
@@ -289,14 +296,14 @@ public:
     return true;
   }
 
-  void RemovePeer(unsigned short port, u64 generation)
+  void RemovePeer(unsigned short port, u64 generation, u32 address = 0x7f000001)
   {
     for (auto& round : m_rounds)
     {
       for (u16 aid = 1; aid <= WiiDSBridgeMaximumAID; ++aid)
       {
         const auto& recipient = round.recipients[aid];
-        if (recipient.port == port && recipient.generation == generation)
+        if (recipient.port == port && recipient.address == address && recipient.generation == generation)
           round.failed_mask |= (1u << aid) & ~round.received_mask;
       }
     }

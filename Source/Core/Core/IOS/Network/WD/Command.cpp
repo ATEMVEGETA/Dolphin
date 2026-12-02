@@ -109,16 +109,17 @@ NetWDCommandDevice::NetWDCommandDevice(EmulationKernel& ios, const std::string& 
   m_wii_ds_bridge_socket.setBlocking(false);
   const auto settings = WD::LoadWiiDSBridgeSettings();
   m_wii_ds_bridge_enabled = settings.enabled;
-  const auto transport = WiiDSLan::Parse(settings.peer_ipv4.c_str());
+  const auto transport = WiiDSLan::ParsePeers(settings.peer_ipv4.c_str());
   if (!transport.valid)
   {
     m_wii_ds_bridge_enabled = false;
-    ERROR_LOG_FMT(IOS_NET, "Invalid Wii-DS peer IPv4 address; Wii-DS bridge disabled");
+    ERROR_LOG_FMT(IOS_NET, "Invalid Wii-DS peer IPv4 list; Wii-DS bridge disabled");
   }
   else
   {
-    const auto& ip = transport.peer;
-    m_wii_ds_bridge_peer_address = sf::IpAddress(ip[0], ip[1], ip[2], ip[3]);
+    m_wii_ds_bridge_peer_addresses.clear();
+    for (const auto& ip : transport.addresses)
+      m_wii_ds_bridge_peer_addresses.emplace_back(ip[0], ip[1], ip[2], ip[3]);
     m_wii_ds_bridge_bind_address = transport.IsLocal() ? sf::IpAddress::LocalHost : sf::IpAddress::Any;
   }
   m_wii_ds_bridge_diagnostics = settings.diagnostics;
@@ -207,10 +208,11 @@ void NetWDCommandDevice::Update()
         now - m_wii_ds_bridge_last_hello >= std::chrono::milliseconds(500))
     {
       auto status = sf::Socket::Status::Done;
-      for (unsigned short port = WD::WiiDSBridgeFirstPort; port <= WD::WiiDSBridgeLastPort; ++port)
+      for (const auto& address : m_wii_ds_bridge_peer_addresses)
       {
-        status = m_wii_ds_bridge_socket.send(WiiDSBridgeHello.data(), WiiDSBridgeHello.size(),
-                                             m_wii_ds_bridge_peer_address, port);
+        for (unsigned short port = WD::WiiDSBridgeFirstPort; port <= WD::WiiDSBridgeLastPort; ++port)
+          status = m_wii_ds_bridge_socket.send(WiiDSBridgeHello.data(), WiiDSBridgeHello.size(),
+                                               address, port);
       }
       if (DiagnosticSample(++m_wii_ds_diagnostic_hellos))
         WriteBridgeDiagnostic(fmt::format("event=HELLO n={} status={}", m_wii_ds_diagnostic_hellos,
@@ -228,7 +230,7 @@ void NetWDCommandDevice::Update()
               "event=PEER_EXPIRED port={} generation={} aid={} associated={} ackAgeMs={}", port,
               peer.generation, peer.client.aid, peer.client.associated,
               std::chrono::duration_cast<std::chrono::milliseconds>(now - peer.last_ack).count()));
-        RemoveBridgePeer(port, 4, true);
+        RemoveBridgePeer(port, peer.address, 4, true);
       }
     }
 
@@ -242,9 +244,13 @@ void NetWDCommandDevice::Update()
       if (m_wii_ds_bridge_socket.receive(reply.data(), reply.size(), received, sender,
                                          sender_port) != sf::Socket::Status::Done)
         break;
-      if (sender != m_wii_ds_bridge_peer_address || sender_port < WD::WiiDSBridgeFirstPort ||
+      if (!sender || std::find(m_wii_ds_bridge_peer_addresses.begin(),
+                              m_wii_ds_bridge_peer_addresses.end(), *sender) ==
+                         m_wii_ds_bridge_peer_addresses.end() ||
+          sender_port < WD::WiiDSBridgeFirstPort ||
           sender_port > WD::WiiDSBridgeLastPort)
         continue;
+      const u32 sender_address = sender->toInteger();
       const std::string_view message(reply.data(), received);
       if (message.size() <= 128 &&
           (message == WiiDSBridgeAck ||
@@ -256,16 +262,17 @@ void NetWDCommandDevice::Update()
         {
           // An older companion cannot represent this parent. Do not register
           // it as connected or advertise a beacon with an invented BSSID.
-          RemoveBridgePeer(sender_port, 4, true);
+          RemoveBridgePeer(sender_port, sender_address, 4, true);
           if (DiagnosticSample(++m_wii_ds_diagnostic_upgrade_required))
             WriteBridgeDiagnostic(fmt::format(
                 "event=PEER_UPGRADE_REQUIRED port={} reason=parent_identity", sender_port));
           continue;
         }
-        auto* previous = m_wii_ds_bridge_peers.Find(sender_port);
+        auto* previous = m_wii_ds_bridge_peers.Find(sender_port, sender_address);
         const auto previous_generation = previous ? previous->generation : 0;
         const auto registration = m_wii_ds_bridge_peers.Register(
-            sender_port, std::string(message), message.ends_with(" M2"), now, parent_identity);
+            sender_port, std::string(message), message.ends_with(" M2"), now, parent_identity,
+            sender_address);
         if (!registration.peer)
         {
           WriteBridgeDiagnostic(fmt::format("event=PEER_REJECT port={} reason={}", sender_port,
@@ -277,11 +284,12 @@ void NetWDCommandDevice::Update()
         if (changed)
         {
           if (previous_generation != 0)
-            m_wii_ds_bridge_rounds.RemovePeer(sender_port, previous_generation);
+            m_wii_ds_bridge_rounds.RemovePeer(sender_port, previous_generation, sender_address);
           if (registration.previous_client)
             QueueBridgeDisconnect(*registration.previous_client, 3);
           WriteBridgeDiagnostic(fmt::format(
-              "event=PEER_READY port={} m2={} p1={} generation={} replaced={}", sender_port,
+              "event=PEER_READY ip={} port={} m2={} p1={} generation={} replaced={}",
+              sender->toString(), sender_port,
               registration.peer->multiplayer, registration.peer->parent_identity,
               registration.peer->generation, previous_generation != 0));
           if (m_wii_ds_bridge_diagnostics)
@@ -295,7 +303,7 @@ void NetWDCommandDevice::Update()
                                             static_cast<int>(status)));
         }
       }
-      else if (m_wii_ds_bridge_peers.Find(sender_port) && received == 11 &&
+      else if (m_wii_ds_bridge_peers.Find(sender_port, sender_address) && received == 11 &&
                std::equal(WiiDSBridgeBinaryMagic.begin(), WiiDSBridgeBinaryMagic.end(),
                           reply.begin()) &&
                u8(reply[8]) == WiiDSBridgeBeaconSentMessage && reply[9] == 0 && reply[10] == 0)
@@ -324,7 +332,7 @@ void NetWDCommandDevice::Update()
             INFO_LOG_FMT(IOS_NET, "Wii-DS bridge: virtual radio reported beacon sent n={}",
                          m_wii_ds_beacon_sent_events);
       }
-      else if (m_wii_ds_bridge_peers.Find(sender_port) && received >= 23 &&
+      else if (m_wii_ds_bridge_peers.Find(sender_port, sender_address) && received >= 23 &&
                std::equal(WiiDSBridgeBinaryMagic.begin(), WiiDSBridgeBinaryMagic.end(),
                           reply.begin()) &&
                (u8(reply[8]) == WiiDSBridgeDSFrameMessage ||
@@ -333,7 +341,7 @@ void NetWDCommandDevice::Update()
         const std::size_t length = (u8(reply[9]) << 8) | u8(reply[10]);
         const bool tagged = u8(reply[8]) == WiiDSBridgeMultiplayerReply;
         const std::size_t prefix_size = tagged ? 4 : 0;
-        auto* peer = m_wii_ds_bridge_peers.Find(sender_port);
+        auto* peer = m_wii_ds_bridge_peers.Find(sender_port, sender_address);
         if (tagged && !peer->multiplayer)
         {
           if (m_wii_ds_bridge_diagnostics && DiagnosticSample(++m_wii_ds_diagnostic_rejects))
@@ -390,7 +398,7 @@ void NetWDCommandDevice::Update()
               frame[25] == 0 && frame[26] == 1 && frame[27] == 0 && frame[28] == 0 &&
               frame[29] == 0)
           {
-            SendBridgeManagementResponse(frame, frame_size, 0xb0, channel, sender_port);
+            SendBridgeManagementResponse(frame, frame_size, 0xb0, channel, *peer);
             if (m_wii_ds_bridge_diagnostics)
               INFO_LOG_FMT(IOS_NET,
                            "Wii-DS bridge: answered DS open-system authentication request");
@@ -403,7 +411,7 @@ void NetWDCommandDevice::Update()
             const auto association = m_wii_ds_bridge_peers.Associate(*peer, mac);
             if (association.aid != 0)
               peer->channel = channel;
-            SendBridgeManagementResponse(frame, frame_size, 0x10, channel, sender_port,
+            SendBridgeManagementResponse(frame, frame_size, 0x10, channel, *peer,
                                          association.aid, association.aid == 0 ? 17 : 0);
             if (association.aid == 0)
             {
@@ -438,7 +446,7 @@ void NetWDCommandDevice::Update()
                     frame, frame_size, m_info.mac, m_wii_ds_native_disconnect_enabled,
                     peer->client))
             {
-              m_wii_ds_bridge_rounds.RemovePeer(sender_port, generation);
+              m_wii_ds_bridge_rounds.RemovePeer(sender_port, generation, sender_address);
               if (m_wii_ds_bridge_notifications.size() < 256)
                 m_wii_ds_bridge_notifications.emplace_back(*notification);
               const u16 reason =
@@ -554,18 +562,18 @@ void NetWDCommandDevice::QueueBridgeDisconnect(const WD::WiiDSBridgeClient& clie
   m_wii_ds_bridge_notifications.emplace_back(notification);
 }
 
-void NetWDCommandDevice::RemoveBridgePeer(unsigned short port, u16 reason, bool notify)
+void NetWDCommandDevice::RemoveBridgePeer(unsigned short port, u32 address, u16 reason, bool notify)
 {
-  if (auto* peer = m_wii_ds_bridge_peers.Find(port))
+  if (auto* peer = m_wii_ds_bridge_peers.Find(port, address))
   {
     if (m_wii_ds_bridge_diagnostics)
       WriteBridgeDiagnostic(fmt::format(
           "event=PEER_REMOVE port={} generation={} aid={} associated={} reason={} notify={}", port,
           peer->generation, peer->client.aid, peer->client.associated, reason, notify));
-    m_wii_ds_bridge_rounds.RemovePeer(port, peer->generation);
+    m_wii_ds_bridge_rounds.RemovePeer(port, peer->generation, address);
     if (notify)
       QueueBridgeDisconnect(peer->client, reason);
-    m_wii_ds_bridge_peers.Remove(port);
+    m_wii_ds_bridge_peers.Remove(port, address);
   }
 }
 
@@ -589,11 +597,11 @@ void NetWDCommandDevice::ProcessBridgeRounds()
     ack[16] = u8(failure_mask);
     for (const auto& recipient : round->recipients)
     {
-      const auto* peer = m_wii_ds_bridge_peers.Find(recipient.port);
+      const auto* peer = m_wii_ds_bridge_peers.Find(recipient.port, recipient.address);
       if (recipient.port != 0 && peer && peer->generation == recipient.generation)
       {
         const auto status = m_wii_ds_bridge_socket.send(ack.data(), ack.size(),
-                                                        m_wii_ds_bridge_peer_address, recipient.port);
+                                                        sf::IpAddress(recipient.address), recipient.port);
         if (m_wii_ds_bridge_diagnostics && (status != sf::Socket::Status::Done ||
                                             failure_mask != 0 || DiagnosticSample(round->id)))
           WriteBridgeDiagnostic(fmt::format("event=ROUND_ACK_TX port={} round={} generation={} "
@@ -637,7 +645,7 @@ void NetWDCommandDevice::StopBridgeSession()
       if (peer.port != 0)
       {
         const auto status = m_wii_ds_bridge_socket.send(stop.data(), stop.size(),
-                                                        m_wii_ds_bridge_peer_address, peer.port);
+                                                        sf::IpAddress(peer.address), peer.port);
         if (m_wii_ds_bridge_diagnostics)
           WriteBridgeDiagnostic(
               fmt::format("event=SESSION_STOP_TX port={} generation={} aid={} transportStatus={}",
@@ -665,7 +673,7 @@ void NetWDCommandDevice::StopBridgeSession()
 
 void NetWDCommandDevice::SendBridgeManagementResponse(const u8* request_frame,
                                                       std::size_t frame_size, u8 response_subtype,
-                                                      u8 channel, unsigned short port, u16 aid,
+                                                      u8 channel, const WD::WiiDSBridgePeer& peer, u16 aid,
                                                       u16 status_code)
 {
   if (frame_size < IEEE80211HeaderSize)
@@ -713,10 +721,10 @@ void NetWDCommandDevice::SendBridgeManagementResponse(const u8* request_frame,
               response + IEEE80211HeaderSize);
 
   const auto status =
-      m_wii_ds_bridge_socket.send(packet.data(), packet.size(), m_wii_ds_bridge_peer_address, port);
+      m_wii_ds_bridge_socket.send(packet.data(), packet.size(), sf::IpAddress(peer.address), peer.port);
   WriteBridgeDiagnostic(fmt::format("event=MANAGEMENT_RESPONSE subtype={:02x} channel={} status={} "
                                     "port={} aid={} associationStatus={} sequence={}",
-                                    response_subtype, channel, static_cast<int>(status), port, aid,
+                                    response_subtype, channel, static_cast<int>(status), peer.port, aid,
                                     status_code,
                                     (u16(response[22]) | (u16(response[23]) << 8)) >> 4));
   if (m_wii_ds_bridge_diagnostics)
@@ -1081,9 +1089,9 @@ IPCReply NetWDCommandDevice::Disassociate(const IOCtlVRequest& request)
       std::copy(m_info.mac.begin(), m_info.mac.end(), frame + 10);
       std::copy(m_info.mac.begin(), m_info.mac.end(), frame + 16);
       frame[24] = 3;
-      (void)m_wii_ds_bridge_socket.send(packet.data(), packet.size(), m_wii_ds_bridge_peer_address,
+      (void)m_wii_ds_bridge_socket.send(packet.data(), packet.size(), sf::IpAddress(peer.address),
                                         peer.port);
-      m_wii_ds_bridge_rounds.RemovePeer(peer.port, peer.generation);
+      m_wii_ds_bridge_rounds.RemovePeer(peer.port, peer.generation, peer.address);
       QueueBridgeDisconnect(peer.client, 3);
       peer.client.associated = false;
       WriteBridgeDiagnostic(
@@ -1197,7 +1205,7 @@ void NetWDCommandDevice::SendBridgeFrame(const IOCtlVRequest& request)
     if (peer.port == 0 || !peer.client.associated)
       continue;
     const auto& outgoing = peer.multiplayer && round ? multiplayer_packet : *packet;
-    status = m_wii_ds_bridge_socket.send(outgoing.data(), outgoing.size(), m_wii_ds_bridge_peer_address,
+    status = m_wii_ds_bridge_socket.send(outgoing.data(), outgoing.size(), sf::IpAddress(peer.address),
                                          peer.port);
     if (m_wii_ds_bridge_diagnostics &&
         (status != sf::Socket::Status::Done || DiagnosticSample(m_wii_ds_diagnostic_tx_frames + 1)))
@@ -1254,7 +1262,7 @@ sf::Socket::Status NetWDCommandDevice::SendBridgeBeaconToPeer(const WD::WiiDSBri
   }
   if (packet_size)
     *packet_size = packet->size();
-  return m_wii_ds_bridge_socket.send(packet->data(), packet->size(), m_wii_ds_bridge_peer_address,
+  return m_wii_ds_bridge_socket.send(packet->data(), packet->size(), sf::IpAddress(peer.address),
                                      peer.port);
 }
 

@@ -98,8 +98,8 @@ void WiiPane::ConnectLayout()
   connect(m_wii_ds_diagnostics_checkbox, &QCheckBox::toggled, this, &WiiPane::SaveWiiDSSettings);
   connect(m_wii_ds_peer_address, &QLineEdit::editingFinished, this, &WiiPane::SaveWiiDSSettings);
   connect(m_wii_ds_peer_address, &QLineEdit::textEdited, this, [this] {
-    const bool valid = WiiDSLan::Parse(m_wii_ds_peer_address->text().trimmed().toStdString().c_str()).valid;
-    m_wii_ds_peer_error->setText(tr("Enter a valid IPv4 address. The previous address remains saved."));
+    const bool valid = WiiDSLan::ParsePeers(m_wii_ds_peer_address->text().trimmed().toStdString().c_str()).valid;
+    m_wii_ds_peer_error->setText(tr("Enter valid IPv4 addresses separated by commas. The previous list remains saved."));
     m_wii_ds_peer_error->setVisible(!valid);
   });
 
@@ -121,14 +121,14 @@ void WiiPane::ConnectLayout()
 void WiiPane::SaveWiiDSSettings()
 {
   const auto peer = m_wii_ds_peer_address->text().trimmed().toStdString();
-  const bool valid = WiiDSLan::Parse(peer.c_str()).valid;
+  const bool valid = WiiDSLan::ParsePeers(peer.c_str()).valid;
   auto settings = IOS::HLE::WD::LoadWiiDSBridgeSettings();
   settings.enabled = m_wii_ds_bridge_checkbox->isChecked();
   settings.diagnostics = m_wii_ds_diagnostics_checkbox->isChecked();
   if (valid)
     settings.peer_ipv4 = peer;
   const bool saved = IOS::HLE::WD::SaveWiiDSBridgeSettings(settings);
-  m_wii_ds_peer_error->setText(saved ? tr("Enter a valid IPv4 address. The previous address remains saved.") :
+  m_wii_ds_peer_error->setText(saved ? tr("Enter valid IPv4 addresses separated by commas. The previous list remains saved.") :
                                       tr("Could not save Wii-DS settings."));
   m_wii_ds_peer_error->setVisible(!saved || !valid);
 }
@@ -149,7 +149,7 @@ void WiiPane::CreateMisc()
   m_wii_ds_diagnostics_checkbox = new QCheckBox(tr("Wii-DS diagnostic logging"));
   m_wii_ds_bridge_checkbox->setToolTip(
       tr("Enables a Wii-DS link with a compatible melonDS device.\n"
-         "Enter the phone or PC address below, and enable Connect to Dolphin in melonDS.\n"
+         "Enter the melonDS PCs' addresses below, and enable Connect to Dolphin in each melonDS.\n"
          "Applies to the next game launch. The emulators can be opened in either order;\n"
          "start the connection from each game's own menu."));
   m_wii_ds_diagnostics_checkbox->setToolTip(
@@ -160,10 +160,11 @@ void WiiPane::CreateMisc()
   m_wii_ds_diagnostics_checkbox->setChecked(wii_ds.diagnostics);
   m_wii_ds_peer_address = new QLineEdit(QString::fromStdString(wii_ds.peer_ipv4));
   m_wii_ds_peer_address->setObjectName(QStringLiteral("wiiDsPeerIPv4"));
-  m_wii_ds_peer_address->setMaxLength(64);
-  m_wii_ds_peer_address->setPlaceholderText(tr("192.168.1.xxx"));
+  m_wii_ds_peer_address->setMaxLength(270);
+  m_wii_ds_peer_address->setPlaceholderText(tr("192.168.1.10, 192.168.1.11"));
   m_wii_ds_peer_address->setToolTip(
-      tr("IPv4 address of the phone or PC running melonDS. Leave empty for same-PC connections.\n"
+      tr("IPv4 addresses of the PCs running melonDS, separated by commas (up to 16 PCs).\n"
+         "Same-PC connections remain available. Leave empty for same-PC connections only.\n"
          "Saved automatically when you leave the field. Applies to the next game launch."));
   m_wii_ds_peer_error = new QLabel;
   m_wii_ds_peer_error->setWordWrap(true);
@@ -213,7 +214,7 @@ void WiiPane::CreateMisc()
   misc_settings_group_layout->addWidget(m_sound_mode_choice_label, 4, 0, 1, 1);
   misc_settings_group_layout->addWidget(m_sound_mode_choice, 4, 1, 1, 1);
   misc_settings_group_layout->addWidget(m_wii_ds_bridge_checkbox, 5, 0, 1, 2);
-  misc_settings_group_layout->addWidget(new QLabel(tr("melonDS device IPv4 address:")), 6, 0);
+  misc_settings_group_layout->addWidget(new QLabel(tr("melonDS PCs (IPv4):")), 6, 0);
   misc_settings_group_layout->addWidget(m_wii_ds_peer_address, 6, 1);
   misc_settings_group_layout->addWidget(m_wii_ds_peer_error, 7, 0, 1, 2);
   misc_settings_group_layout->addWidget(m_wii_ds_diagnostics_checkbox, 8, 0, 1, 2);
